@@ -1213,7 +1213,9 @@ class Stream[T](typing.Iterable[T]):
 
                 @functools.wraps(pred)
                 async def pred_dealing_with_tuple_async_form[*Ts](x: tuple[*Ts]):
-                    assert isinstance(x, tuple), f'{x} is not a tuple that able to be unpacked.'
+                    assert isinstance(
+                        x, tuple
+                    ), f"{x} is not a tuple that able to be unpacked."
                     return await pred_dealing_with_unpackeds(*x)
 
                 pred = pred_dealing_with_tuple_async_form
@@ -1231,7 +1233,9 @@ class Stream[T](typing.Iterable[T]):
 
             @functools.wraps(pred)
             def pred_dealing_with_tuple[*Ts](x: tuple[*Ts]):
-                assert isinstance(x, tuple), f'{x} is not a tuple that able to be unpacked.'
+                assert isinstance(
+                    x, tuple
+                ), f"{x} is not a tuple that able to be unpacked."
                 return pred_dealing_with_unpackeds(*x)
 
             pred = pred_dealing_with_tuple
@@ -1838,12 +1842,17 @@ class GSLogger:
 
 
 def SuccessOrDefault[R](
-    f: typing.Callable[[], R], default=None
+    f: typing.Callable[[], R],
+    default=None,
+    execType: type[Exception] | tuple[type[Exception]] = Exception,
 ) -> typing.Optional[R]:
     try:
         return f()
-    except:
-        return default
+    except Exception as e:
+        if isinstance(e, execType):
+            return default
+        else:
+            raise
 
 
 class CommitUnpressureizer:
