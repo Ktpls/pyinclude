@@ -1,5 +1,7 @@
 from .shared import TaskState
 import asyncio
+import collections
+import inspect
 import typing
 
 
@@ -87,3 +89,111 @@ class GatheredBatchProcessing:
             # 在条件锁外执行批处理
             if ltask_waiting:
                 await self._batch_process_safe_checked(ltask_waiting)
+
+
+T = typing.TypeVar("T")
+
+
+async def consume_coroutines(
+    gen: typing.Iterator[typing.Coroutine]
+    | typing.AsyncIterator[typing.Coroutine],
+    concurrent_num: int,
+    keep_order: bool = True,
+) -> typing.AsyncIterator[T]:
+    """
+    从 gen 中循环获取协程，最多同时执行 concurrent_num 个。
+    - keep_order=False: 协程完成时立刻按完成顺序 yield 结果
+    - keep_order=True:  按提交顺序 yield 结果（结果放入 buffer 对应位置，
+      循环 yield buffer 的下一个直到下一个是未完成的占位或耗尽）
+    协程内抛出的异常会在对应结果被取到时向外传播。
+    """
+    # inspect 检查：原生异步生成器，或 __anext__ 为协程函数的自定义异步迭代器
+    if inspect.isasyncgen(gen):
+        is_async = True
+    else:
+        next_func = getattr(type(gen), "__anext__", None)
+        is_async = inspect.iscoroutinefunction(next_func)
+    if is_async:
+        gen_iter = typing.cast(typing.AsyncIterator, gen).__aiter__()
+    else:
+        gen_iter = typing.cast(typing.Iterator, gen).__iter__()
+
+    # keep_order 模式下 buffer 直接保存 future；未完成的 future 即占位
+    yield_buffer: collections.deque = collections.deque()
+    pending: set[asyncio.Future] = set()
+    exhausted = False
+
+    try:
+        while True:
+            # 填充：直到执行中协程数 >= concurrent_num 或生成器耗尽
+            while not exhausted and len(pending) < concurrent_num:
+                try:
+                    if is_async:
+                        item = await gen_iter.__anext__()
+                    else:
+                        item = next(gen_iter)
+                except (StopAsyncIteration, StopIteration):
+                    exhausted = True
+                    break
+                fut = asyncio.ensure_future(item)
+                pending.add(fut)
+                if keep_order:
+                    yield_buffer.append(fut)
+            if not pending:
+                break
+            done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for fut in done:
+                pending.discard(fut)
+                try:
+                    result = fut.result()
+                except BaseException:
+                    # 传播异常前，取消/回收其余协程，避免异常未被检索的警告
+                    for other in pending:
+                        other.cancel()
+                    for other in pending:
+                        try:
+                            other.exception()
+                        except (asyncio.CancelledError, asyncio.InvalidStateError):
+                            pass
+                    pending.clear()
+                    raise
+                if not keep_order:
+                    yield result
+            if keep_order:
+                # 循环 yield buffer 的下一个已完成的 future，直到队首是未完成占位或耗尽
+                while yield_buffer and yield_buffer[0].done():
+                    f = yield_buffer.popleft()
+                    try:
+                        yield f.result()
+                    except BaseException:
+                        # 传播异常前，取消/回收其余协程，避免异常未被检索的警告
+                        for other in pending:
+                            other.cancel()
+                        for other in pending:
+                            try:
+                                other.exception()
+                            except (asyncio.CancelledError, asyncio.InvalidStateError):
+                                pass
+                        pending.clear()
+                        raise
+        # 生成器耗尽且全部完成后，drain 剩余 buffer（此时不会有未完成占位残留）
+        while yield_buffer:
+            f = yield_buffer.popleft()
+            try:
+                yield f.result()
+            except BaseException:
+                # 传播异常前，取消/回收其余协程，避免异常未被检索的警告
+                for other in pending:
+                    other.cancel()
+                for other in pending:
+                    try:
+                        other.exception()
+                    except (asyncio.CancelledError, asyncio.InvalidStateError):
+                        pass
+                pending.clear()
+                raise
+    except GeneratorExit:
+        # 消费者提前关闭时，取消尚未完成的协程
+        for fut in pending:
+            if not fut.done():
+                fut.cancel()
